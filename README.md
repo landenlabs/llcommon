@@ -11,9 +11,9 @@ Flat layout, matching the existing per-project convention, so `#include "directo
 - `ll_stdhdr.hpp` — common platform typedefs/defines (`HAVE_WIN`, etc.)
 - `lstring.hpp` — `std::string` wrapper used throughout
 - `directory.cpp/hpp` — cross-platform directory enumeration (POSIX `dirent` / Win32 `FindFirstFile`) and file utilities (`DirUtil::*`)
-- `parseutil.cpp/hpp` — CLI option parsing helpers, `Colors::showError`
+- `parseutil.cpp/hpp` — CLI option parsing helpers
 - `signals.cpp/hpp` — Ctrl-C / `SIGINT` handling on both platforms
-- `colors.hpp` — terminal color codes
+- `colors.hpp` — terminal color codes, `Colors::showError`/`colorize` helpers
 - `split.hpp` — string split helpers
 
 ## Usage
@@ -22,4 +22,4 @@ Add as a git submodule at `<project>/llcommon` (sibling to `<project>/<project>/
 
 ## License
 
-Apache License 2.0 — see `LICENSE.txt`.
+Apache License 2.0 — see `LICENSE`.
