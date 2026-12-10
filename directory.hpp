@@ -44,6 +44,7 @@
 #pragma once
 
 #include "ll_stdhdr.hpp"
+#include <cstdint>
 
 
 #ifdef HAVE_WIN
@@ -99,8 +100,21 @@ public:
     // Advance to next file or directory and return true if more items are present.
     bool   more();
 
-    // Return true if current file is a directory
-    bool   is_directory() const;
+    // Return true if current file is a directory.
+    // Posix: symlinks are not followed unless followLinks is true (then a symlink to a
+    // directory counts). A caller that follows links must guard against link cycles.
+    // Windows: directory symlinks and junctions always count - see is_link().
+    bool   is_directory(bool followLinks = false) const;
+
+    // Return true if current entry is a symbolic link (posix DT_LNK) or, on Windows,
+    // a symlink or junction/mount-point reparse point. Callers that must not follow
+    // links (to avoid directory cycles) should skip recursing when this is true.
+    bool   is_link() const;
+
+    // Return true and set outSize if the entry's size is available without an extra
+    // system call (Windows: from the FindNextFile data, 64-bit). Returns false on posix,
+    // where callers should stat()/lstat() the entry themselves.
+    bool   fileSize(uint64_t& outSize) const;
 
     // Return file/directory entry name
     const char* name() const;
@@ -122,7 +136,8 @@ private:
     WIN32_FIND_DATA my_dirent;      // Data structure describes the file found
 
     HANDLE      my_dir_hnd;     // Search handle returned by FindFirstFile
-    lstring     my_dirName;     // Directory name
+    lstring     my_dirName;     // Directory name (as given by caller)
+    lstring     my_baseDir;     // Absolute directory path, with trailing slash, set by begin()
 #else
     bool        my_is_more;
     DIR*        my_pDir;

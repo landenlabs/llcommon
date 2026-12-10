@@ -32,6 +32,7 @@
 #include "directory.hpp"
 
 #include <iostream>
+#include <vector>
 
 const char EXTN_CHAR = '.';
 const char* BACKUP_SUFFIX = "_tmp";
@@ -66,11 +67,54 @@ inline static bool isDir(DWORD attr) {
 
 //-------------------------------------------------------------------------------------------------
 // Return 'clean' full path, remove extra slashes.
+// GetFullPathName returns the required size (incl. terminator) when the buffer is too
+// small and leaves the buffer untouched, so retry with a heap buffer rather than copying
+// uninitialized stack memory. On failure fname is left unchanged.
 static lstring& GetFullPath(lstring& fname) {
     char fullPath[MAX_PATH];
-    DWORD len1 = GetFullPathName(fname, ARRAYSIZE(fullPath), fullPath, NULL);
-    fname = fullPath;
+    DWORD len = GetFullPathName(fname, ARRAYSIZE(fullPath), fullPath, NULL);
+    if (len == 0)
+        return fname;
+    if (len < ARRAYSIZE(fullPath)) {
+        fname = fullPath;
+        return fname;
+    }
+    std::vector<char> bigPath(len);
+    len = GetFullPathName(fname, (DWORD)bigPath.size(), bigPath.data(), NULL);
+    if (len > 0 && len < bigPath.size())
+        fname = bigPath.data();
     return fname;
+}
+
+//-------------------------------------------------------------------------------------------------
+// True for the "." and ".." entries.
+inline static bool isDotDir(const WIN32_FIND_DATA& ent) {
+    return isDir(ent.dwFileAttributes)
+        && strspn(ent.cFileName, ".") == strlen(ent.cFileName);
+}
+
+//-------------------------------------------------------------------------------------------------
+// The ANSI find API replaces characters not representable in the active code page
+// with '?' (never legal in a Windows file name). name() then falls back to the 8.3
+// short name, but short names are often disabled (default on non-system volumes),
+// leaving cAlternateFileName empty. An empty name made fullName() return the parent
+// directory itself, so callers recursed into the same directory until their depth
+// limit - exponential when several such entries exist. Skip those entries instead.
+inline static bool isUnusableName(const WIN32_FIND_DATA& ent) {
+    return strchr(ent.cFileName, '?') != nullptr && ent.cAlternateFileName[0] == '\0';
+}
+
+//-------------------------------------------------------------------------------------------------
+// Return true if entry should be skipped by begin()/more().
+static bool skipEntry(const WIN32_FIND_DATA& ent, const lstring& baseDir) {
+    if (isDotDir(ent))
+        return true;
+    if (isUnusableName(ent)) {
+        std::cerr << "Skipping entry with name not representable in code page "
+            << GetACP() << " (and no 8.3 short name) in: " << baseDir << std::endl;
+        return true;
+    }
+    return false;
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -104,22 +148,32 @@ bool Directory_files::begin() {
     DWORD attr = GetFileAttributes(dir);
     int err = GetLastError();       // Error 3 = invalid path.
 
+    // Compute the absolute base directory (with trailing slash) once, so fullName()
+    // is a plain string join instead of a GetFullPathName call per entry.
     if (isDir(attr)) {
         dir += ANY;
-    } else { // if (attr != INVALID_FILE_ATTRIBUTES)
-        GetFullPath(my_dirName);
-        // Peel off one subdir from reference name.
-        size_t pos = my_dirName.find_last_of(":/\\");
+        my_baseDir = dir;
+        my_baseDir.resize(my_baseDir.length() - 1);    // drop '*', keep trailing slash
+        GetFullPath(my_baseDir);                        // "C:" -> "C:\", "." -> "C:\cwd\"
+    } else { // pattern (e.g. "dir\*.txt") or plain file
+        my_baseDir = dir;
+        GetFullPath(my_baseDir);
+        // Peel off the name/pattern part, keep trailing slash.
+        size_t pos = my_baseDir.find_last_of(":/\\");
         if (pos != std::string::npos)
-            my_dirName.resize(pos);
+            my_baseDir.resize(pos + 1);
     }
+    if (!my_baseDir.empty() && my_baseDir.back() != SLASH_CHAR && my_baseDir.back() != '/')
+        my_baseDir += SLASH;
 
-    my_dir_hnd = FindFirstFile(dir, &my_dirent);
+    // LARGE_FETCH uses bigger kernel buffers per call - fewer round trips on big
+    // directories and network shares. FindExInfoStandard keeps cAlternateFileName
+    // (8.3 name) populated, which name() needs as a fallback.
+    my_dir_hnd = FindFirstFileEx(dir, FindExInfoStandard, &my_dirent,
+        FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
     bool is_more = (my_dir_hnd != INVALID_HANDLE_VALUE);
 
-    while (is_more
-        && (isDir(my_dirent.dwFileAttributes)
-    && strspn(my_dirent.cFileName, ".") == strlen(my_dirent.cFileName) )) {
+    while (is_more && skipEntry(my_dirent, my_baseDir)) {
         is_more = (FindNextFile(my_dir_hnd, &my_dirent) != 0);
     }
 
@@ -137,9 +191,7 @@ bool Directory_files::more() {
         //   skip any dot-directories.
         do {
             is_more = (FindNextFile(my_dir_hnd, &my_dirent) != 0);
-        } while (is_more
-            && (isDir(my_dirent.dwFileAttributes)
-        && strspn(my_dirent.cFileName, ".") == strlen(my_dirent.cFileName)));
+        } while (is_more && skipEntry(my_dirent, my_baseDir));
 
     }
 
@@ -147,8 +199,31 @@ bool Directory_files::more() {
 }
 
 //-------------------------------------------------------------------------------------------------
-bool Directory_files::is_directory() const {
+// followLinks is ignored: the find data already reports directory symlinks and junctions
+// as directories (use is_link() to skip them).
+bool Directory_files::is_directory(bool /* followLinks */) const {
     return (my_dir_hnd != INVALID_HANDLE_VALUE && isDir(my_dirent.dwFileAttributes));
+}
+
+//-------------------------------------------------------------------------------------------------
+// Only name-surrogate reparse points (symlinks, junctions/mount points) count as links.
+// Other reparse tags - OneDrive/cloud placeholders, dedup, WCI, etc. - are ordinary
+// files and folders whose contents must still be scanned.
+bool Directory_files::is_link() const {
+    if (my_dir_hnd == INVALID_HANDLE_VALUE)
+        return false;
+    if ((my_dirent.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+        return false;
+    DWORD tag = my_dirent.dwReserved0;  // reparse tag, valid when REPARSE_POINT is set
+    return tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT;
+}
+
+//-------------------------------------------------------------------------------------------------
+bool Directory_files::fileSize(uint64_t& outSize) const {
+    if (my_dir_hnd == INVALID_HANDLE_VALUE)
+        return false;
+    outSize = ((uint64_t)my_dirent.nFileSizeHigh << 32) | my_dirent.nFileSizeLow;
+    return true;
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -164,8 +239,15 @@ const char* Directory_files::name() const {
 
 //-------------------------------------------------------------------------------------------------
 const lstring& Directory_files::fullName(lstring& fname) const {
-    fname = my_dirName + SLASH + name();
-    return GetFullPath(fname);
+    const char* entName = name();
+    if (entName == nullptr) {
+        fname.clear();
+        return fname;
+    }
+    // my_baseDir is already absolute with a trailing slash (see begin()).
+    fname = my_baseDir;
+    fname += entName;
+    return fname;
 }
 
 #else   // else not windows below
@@ -231,8 +313,10 @@ bool Directory_files::more() {
                 std::cerr << my_baseDir <<  " Eror=" << strerror(error) << std::endl;
             }
             my_is_more = my_pDirEnt != NULL;
-            isDotDir = my_is_more && my_pDirEnt->d_type == DT_DIR &&
-                my_pDirEnt->d_name[0] == '.' && ! isalnum(my_pDirEnt->d_name[1]);
+            // Skip exactly "." and ".." (by name, so DT_UNKNOWN filesystems are covered too).
+            isDotDir = my_is_more && my_pDirEnt->d_name[0] == '.' &&
+                (my_pDirEnt->d_name[1] == '\0' ||
+                 (my_pDirEnt->d_name[1] == '.' && my_pDirEnt->d_name[2] == '\0'));
         } while (isDotDir);   // was recursive (more() calling itself); loop avoids unbounded stack growth
     }
 
@@ -240,13 +324,54 @@ bool Directory_files::more() {
 }
 
 //-------------------------------------------------------------------------------------------------
-bool Directory_files::is_directory() const {
-    return my_pDirEnt != nullptr && my_pDirEnt->d_type == DT_DIR;
+// Entry type without following links. Some filesystems (network, FUSE, older NFS) leave
+// d_type as DT_UNKNOWN, so fall back to lstat() for those.
+static unsigned char entryType(const Directory_files& dir, const struct dirent* ent) {
+    if (ent == nullptr)
+        return DT_UNKNOWN;
+    if (ent->d_type != DT_UNKNOWN)
+        return ent->d_type;
+    lstring fname;
+    dir.fullName(fname);
+    struct stat sb;
+    if (lstat(fname.c_str(), &sb) != 0)
+        return DT_UNKNOWN;
+    if (S_ISDIR(sb.st_mode))
+        return DT_DIR;
+    if (S_ISLNK(sb.st_mode))
+        return DT_LNK;
+    return DT_REG;
+}
+
+//-------------------------------------------------------------------------------------------------
+bool Directory_files::is_directory(bool followLinks) const {
+    unsigned char type = entryType(*this, my_pDirEnt);
+    if (type == DT_DIR)
+        return true;
+    if (followLinks && type == DT_LNK) {
+        // stat() follows the link to its target.
+        lstring fname;
+        fullName(fname);
+        struct stat sb;
+        return stat(fname.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode);
+    }
+    return false;
 }
 
 //-------------------------------------------------------------------------------------------------
 const char* Directory_files::name() const {
     return (my_pDirEnt != nullptr) ? my_pDirEnt->d_name : nullptr;
+}
+
+//-------------------------------------------------------------------------------------------------
+bool Directory_files::is_link() const {
+    return entryType(*this, my_pDirEnt) == DT_LNK;
+}
+
+//-------------------------------------------------------------------------------------------------
+// Size isn't part of struct dirent - caller must stat()/lstat() the entry.
+bool Directory_files::fileSize(uint64_t& /* outSize */) const {
+    return false;
 }
 
 //-------------------------------------------------------------------------------------------------
